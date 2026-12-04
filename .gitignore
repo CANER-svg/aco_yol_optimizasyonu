@@ -1,0 +1,30 @@
+# Gizli API anahtarları ve ortam dosyaları (UYARI 1 - Zorunlu)
+.env
+.streamlit/secrets.toml
+
+# Üretilen grafik çıktıları (UYARI 1 - Zorunlu)
+figure/
+
+# API önbellek dosyaları (isteğe bağlı olarak yeniden üretilir)
+data/cache/
+
+# Python önbellek ve derleme dosyaları
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Sanal ortamlar
+venv/
+.venv/
+env/
+
+# Jupyter Notebook geçici dosyaları
+.ipynb_checkpoints/
+
+# İşletim sistemi ve IDE dosyaları
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
