@@ -93,8 +93,8 @@ Projede gerçek karayolu sürüş mesafelerini (`mode="driving"`) çekmek için 
 
 1. [Google Cloud Console](https://console.cloud.google.com/) üzerinden bir proje oluşturun.
 2. **APIs & Services → Library** bölümünden şu iki API'yi etkinleştirin:
-   - **Geocoding API** (adreslerden koordinat alma)
-   - **Distance Matrix API** (gerçek sürüş mesafesi ve süresi matrisi)
+   - **Routes API** (gerçek sürüş mesafesi ve süresi matrisi — `computeRouteMatrix`)
+   - **Geocoding API** (adreslerden koordinat doğrulama — isteğe bağlı)
 3. Oluşturduğunuz API anahtarını aşağıdaki iki yöntemden **birine** kaydedin:
 
 **Yöntem 1 — `.env` dosyası:**

@@ -1,17 +1,16 @@
 """
 core/matrix_utils.py
 ====================
-Google Maps API (Geocoding API & Distance Matrix API) entegrasyonu ve
+Google Maps API (Routes API v2, Geocoding API & Distance Matrix API) entegrasyonu ve
 mesafe/süre matrisi yönetimi.
 
 Özellikler:
 - API anahtarını güvenli şekilde önce Streamlit secrets (.streamlit/secrets.toml),
   ardından .env dosyasından (python-dotenv) okur.
 - Google Maps Geocoding API ile adreslerden gerçek koordinat ve doğrulanmış adres çeker.
-- Google Maps Distance Matrix API (mode="driving") ile gerçek karayolu sürüş mesafesi
-  ve sürüş süresi matrisi oluşturur.
-- Google'ın tek istekteki 100 eleman sınırını (origin x destination <= 100) aşmamak
-  için 10x10 parçalı (batch) sorgulama yapar.
+- Öncelikli olarak yeni Google Maps Routes API (`computeRouteMatrix`, DRIVE modu) ile
+  gerçek karayolu sürüş mesafesi ve sürüş süresi matrisi oluşturur; eski projeler için
+  Distance Matrix API (Legacy) yedeğini de destekler.
 - API kotasını korumak için sonuçları yerel JSON önbelleğine (data/cache/) kaydeder.
 - API anahtarı girilmediğinde veya offline kullanımda Haversine yedek modunu sunar.
 """
@@ -26,6 +25,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
+import requests
 from dotenv import load_dotenv
 
 from config import (
@@ -155,6 +155,7 @@ def geocode_locations_with_google_maps(
     gmaps = googlemaps.Client(key=resolved_key)
     api_hits = 0
     cache_hits = 0
+    first_error: Optional[str] = None
 
     for loc in updated_locations:
         address = loc["adres"]
@@ -183,56 +184,208 @@ def geocode_locations_with_google_maps(
                     "google_adres": formatted,
                 }
                 api_hits += 1
-        except Exception:
+        except Exception as exc:
             # Tek bir adreste hata olursa yerleşik koordinat bozulmaz
+            if first_error is None:
+                first_error = str(exc)
             continue
 
     if use_cache and api_hits > 0:
         _save_json_cache(GEOCODE_CACHE_PATH, cache)
 
-    status = (
-        f"Google Maps Geocoding API tamamlandı "
-        f"(API sorgusu: {api_hits}, önbellek: {cache_hits})."
-    )
+    if api_hits == 0 and cache_hits == 0 and first_error:
+        status = (
+            f"Google Maps Geocoding API yanıt vermedi ({first_error}); "
+            "yerleşik doğrulanmış koordinatlar kullanılıyor."
+        )
+    else:
+        status = (
+            f"Google Maps Geocoding API tamamlandı "
+            f"(API sorgusu: {api_hits}, önbellek: {cache_hits})."
+        )
     return updated_locations, status
 
 
-def build_google_maps_distance_matrix(
-    locations: Sequence[Dict[str, Any]],
-    api_key: str,
-    use_cache: bool = True,
-    batch_size: int = GOOGLE_MAPS_BATCH_SIZE,
-) -> DistanceMatrixBundle:
-    """
-    Google Maps Distance Matrix API (driving) kullanarak N x N gerçek karayolu
-    mesafe matrisi (km) ve sürüş süresi matrisi (dakika) oluşturur.
+ROUTES_MATRIX_URL = "https://routes.googleapis.com/distanceMatrix/v2:computeRouteMatrix"
+ROUTES_MAX_BATCH_SIZE = 25  # 25 x 25 = 625 eleman (Routes API üst sınırı)
 
-    Google Maps API'nin istek başı 100 eleman sınırına uymak için lokasyonları
-    `batch_size x batch_size` (varsayılan 10x10 = 100) bloklar halinde sorgular.
+
+def _parse_duration_seconds(duration_str: Optional[str]) -> float:
+    """Google Routes API süre metnini (örn. '412s' veya '412.5s') saniyeye çevirir."""
+    if not duration_str:
+        return 0.0
+    cleaned = str(duration_str).strip().rstrip("s")
+    try:
+        return float(cleaned)
+    except ValueError:
+        return 0.0
+
+
+def _extract_routes_error(resp: requests.Response) -> str:
+    """Routes API hata yanıtından okunabilir mesaj çıkarır."""
+    try:
+        payload = resp.json()
+        if isinstance(payload, list) and payload:
+            payload = payload[0]
+        if isinstance(payload, dict) and "error" in payload:
+            err = payload["error"]
+            msg = err.get("message") or str(err)
+            status = err.get("status", "")
+            return f"{status}: {msg}" if status else msg
+    except Exception:
+        pass
+    return (resp.text or "").strip()[:240] or f"HTTP {resp.status_code}"
+
+
+def _fetch_routes_api_matrix(
+    coords_tuple: Sequence[Tuple[float, float]],
+    api_key: str,
+) -> Tuple[np.ndarray, np.ndarray, int]:
+    """
+    Yeni Google Maps Routes API (`computeRouteMatrix`) ile gerçek karayolu
+    sürüş mesafesi (km) ve süresi (dakika) matrisini oluşturur.
+    """
+    n = len(coords_tuple)
+    dist_km = np.zeros((n, n), dtype=float)
+    dur_min = np.zeros((n, n), dtype=float)
+    seen = np.zeros((n, n), dtype=bool)
+    fallback_cells = 0
+
+    headers = {
+        "Content-Type": "application/json",
+        "X-Goog-Api-Key": api_key,
+        "X-Goog-FieldMask": (
+            "originIndex,destinationIndex,status,condition,distanceMeters,duration"
+        ),
+    }
+
+    def _to_waypoint(lat: float, lon: float) -> Dict[str, Any]:
+        return {
+            "waypoint": {
+                "location": {
+                    "latLng": {
+                        "latitude": lat,
+                        "longitude": lon,
+                    }
+                }
+            }
+        }
+
+    for i_start in range(0, n, ROUTES_MAX_BATCH_SIZE):
+        i_end = min(i_start + ROUTES_MAX_BATCH_SIZE, n)
+        origins_payload = [
+            _to_waypoint(lat, lon) for lat, lon in coords_tuple[i_start:i_end]
+        ]
+
+        for j_start in range(0, n, ROUTES_MAX_BATCH_SIZE):
+            j_end = min(j_start + ROUTES_MAX_BATCH_SIZE, n)
+            dests_payload = [
+                _to_waypoint(lat, lon) for lat, lon in coords_tuple[j_start:j_end]
+            ]
+
+            body = {
+                "origins": origins_payload,
+                "destinations": dests_payload,
+                "travelMode": "DRIVE",
+                "routingPreference": "TRAFFIC_UNAWARE",
+                "languageCode": GOOGLE_MAPS_LANGUAGE,
+                "units": "METRIC",
+            }
+
+            resp = requests.post(
+                ROUTES_MATRIX_URL,
+                headers=headers,
+                json=body,
+                timeout=30,
+            )
+            if resp.status_code != 200:
+                raise RuntimeError(
+                    f"Google Routes API hatası (HTTP {resp.status_code}): "
+                    f"{_extract_routes_error(resp)}"
+                )
+
+            elements = resp.json()
+            if isinstance(elements, dict) and "error" in elements:
+                err = elements["error"]
+                raise RuntimeError(
+                    f"Google Routes API hatası: {err.get('message', err)}"
+                )
+            if not isinstance(elements, list):
+                raise RuntimeError("Google Routes API beklenmeyen yanıt biçimi döndürdü.")
+
+            for elem in elements:
+                if isinstance(elem, dict) and "error" in elem:
+                    err = elem["error"]
+                    raise RuntimeError(
+                        f"Google Routes API hatası: {err.get('message', err)}"
+                    )
+
+                local_i = int(elem.get("originIndex", 0))
+                local_j = int(elem.get("destinationIndex", 0))
+                global_i = i_start + local_i
+                global_j = j_start + local_j
+                seen[global_i, global_j] = True
+
+                if global_i == global_j:
+                    dist_km[global_i, global_j] = 0.0
+                    dur_min[global_i, global_j] = 0.0
+                    continue
+
+                status = elem.get("status") or {}
+                status_ok = not status or status.get("code", 0) == 0
+                condition = elem.get("condition", "")
+
+                if status_ok and condition == "ROUTE_EXISTS" and (
+                    "distanceMeters" in elem or "duration" in elem
+                ):
+                    dist_km[global_i, global_j] = (
+                        float(elem.get("distanceMeters", 0.0)) / 1000.0
+                    )
+                    dur_min[global_i, global_j] = (
+                        _parse_duration_seconds(elem.get("duration")) / 60.0
+                    )
+                else:
+                    fallback_dist = haversine_distance(
+                        coords_tuple[global_i], coords_tuple[global_j]
+                    )
+                    dist_km[global_i, global_j] = fallback_dist
+                    dur_min[global_i, global_j] = (
+                        fallback_dist / ESTIMATED_URBAN_SPEED_KMH
+                    ) * 60.0
+                    fallback_cells += 1
+
+    # Yanıtta hiç dönmeyen hücre varsa Haversine ile doldur
+    for i in range(n):
+        for j in range(n):
+            if i != j and not seen[i, j]:
+                fallback_dist = haversine_distance(coords_tuple[i], coords_tuple[j])
+                dist_km[i, j] = fallback_dist
+                dur_min[i, j] = (fallback_dist / ESTIMATED_URBAN_SPEED_KMH) * 60.0
+                fallback_cells += 1
+
+    if n > 1 and fallback_cells >= n * (n - 1):
+        raise RuntimeError(
+            "Google Routes API hiçbir rota çifti için geçerli sürüş mesafesi döndürmedi."
+        )
+
+    return dist_km, dur_min, fallback_cells
+
+
+def _fetch_legacy_distance_matrix(
+    locations: Sequence[Dict[str, Any]],
+    coords_tuple: Sequence[Tuple[float, float]],
+    api_key: str,
+    batch_size: int = GOOGLE_MAPS_BATCH_SIZE,
+) -> Tuple[np.ndarray, np.ndarray, int]:
+    """
+    Eski (Legacy) Google Maps Distance Matrix API'yi etkinleştirmiş projeler için
+    geriye dönük uyumlu 10x10 parçalı sorgulama.
     """
     import googlemaps
 
     n = len(locations)
-    loc_hash = _compute_locations_hash(locations)
-    cache_key = f"gmaps_{GOOGLE_MAPS_TRAVEL_MODE}_{loc_hash}"
-
-    # 1) Önbellek kontrolü
-    if use_cache:
-        cache = _load_json_cache(DISTANCE_CACHE_PATH)
-        if cache_key in cache:
-            entry = cache[cache_key]
-            return DistanceMatrixBundle(
-                distance_matrix_km=np.array(entry["distance_matrix_km"], dtype=float),
-                duration_matrix_min=np.array(entry["duration_matrix_min"], dtype=float),
-                source="google_maps",
-                source_label="Google Maps API (Driving Distance - Önbellek)",
-                from_cache=True,
-            )
-
-    # 2) Canlı Google Maps Distance Matrix API sorgulaması (parçalı / batch)
     gmaps = googlemaps.Client(key=api_key)
     coords_str = [f"{loc['lat']},{loc['lon']}" for loc in locations]
-    coords_tuple = [(float(loc["lat"]), float(loc["lon"])) for loc in locations]
 
     dist_km = np.zeros((n, n), dtype=float)
     dur_min = np.zeros((n, n), dtype=float)
@@ -269,7 +422,6 @@ def build_google_maps_distance_matrix(
                         dist_km[global_i, global_j] = elem["distance"]["value"] / 1000.0
                         dur_min[global_i, global_j] = elem["duration"]["value"] / 60.0
                     else:
-                        # Rota bulunamayan tekil hücre için Haversine yedeği
                         fallback_dist = haversine_distance(
                             coords_tuple[global_i], coords_tuple[global_j]
                         )
@@ -278,6 +430,60 @@ def build_google_maps_distance_matrix(
                             fallback_dist / ESTIMATED_URBAN_SPEED_KMH
                         ) * 60.0
                         fallback_cells += 1
+
+    return dist_km, dur_min, fallback_cells
+
+
+def build_google_maps_distance_matrix(
+    locations: Sequence[Dict[str, Any]],
+    api_key: str,
+    use_cache: bool = True,
+    batch_size: int = GOOGLE_MAPS_BATCH_SIZE,
+) -> DistanceMatrixBundle:
+    """
+    Google Maps Routes API v2 (`computeRouteMatrix`, DRIVE modu) kullanarak N x N
+    gerçek karayolu mesafe matrisi (km) ve sürüş süresi matrisi (dakika) oluşturur.
+
+    Eğer proje yalnızca eski Distance Matrix API (Legacy) etkinse otomatik olarak
+    eski uç noktaya düşerek geriye dönük uyumluluk sağlar.
+    """
+    loc_hash = _compute_locations_hash(locations)
+    cache_key = f"gmaps_{GOOGLE_MAPS_TRAVEL_MODE}_{loc_hash}"
+
+    # 1) Önbellek kontrolü
+    if use_cache:
+        cache = _load_json_cache(DISTANCE_CACHE_PATH)
+        if cache_key in cache:
+            entry = cache[cache_key]
+            return DistanceMatrixBundle(
+                distance_matrix_km=np.array(entry["distance_matrix_km"], dtype=float),
+                duration_matrix_min=np.array(entry["duration_matrix_min"], dtype=float),
+                source="google_maps",
+                source_label="Google Maps API (Driving Distance - Önbellek)",
+                from_cache=True,
+            )
+
+    # 2) Önce yeni Routes API v2, başarısız olursa Legacy Distance Matrix API dene
+    coords_tuple = [(float(loc["lat"]), float(loc["lon"])) for loc in locations]
+    source_label = "Google Maps Routes API (Gerçek Karayolu / Driving Distance)"
+
+    try:
+        dist_km, dur_min, fallback_cells = _fetch_routes_api_matrix(
+            coords_tuple=coords_tuple,
+            api_key=api_key,
+        )
+    except Exception as routes_exc:
+        try:
+            dist_km, dur_min, fallback_cells = _fetch_legacy_distance_matrix(
+                locations=locations,
+                coords_tuple=coords_tuple,
+                api_key=api_key,
+                batch_size=batch_size,
+            )
+            source_label = "Google Maps Distance Matrix API (Gerçek Karayolu)"
+        except Exception:
+            # Yeni projelerde asıl çözüm Routes API olduğundan onun hata mesajını yükselt
+            raise routes_exc
 
     # 3) Önbelleğe kaydet
     if use_cache:
@@ -299,7 +505,7 @@ def build_google_maps_distance_matrix(
         distance_matrix_km=dist_km,
         duration_matrix_min=dur_min,
         source="google_maps",
-        source_label="Google Maps API (Gerçek Karayolu / Driving Distance)",
+        source_label=source_label,
         from_cache=False,
         warning_message=warning,
     )
