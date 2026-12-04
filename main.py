@@ -79,8 +79,8 @@ st.markdown(
             color: #ffffff;
         }
         div[data-testid="stMetric"] {
-            background-color: #f8fafc;
-            border: 1px solid #e2e8f0;
+            background-color: var(--secondary-background-color);
+            border: 1px solid rgba(128, 128, 128, 0.25);
             padding: 0.9rem 1rem;
             border-radius: 12px;
         }
